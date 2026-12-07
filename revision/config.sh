@@ -6,19 +6,28 @@ RESULTS_DIR="${RESULTS_DIR:-$REPO_DIR/results}"               # every output goe
 
 # ---- Conda environment (created by setup_env.sh) ----
 CONDA_ACTIVATE="${CONDA_ACTIVATE:-$HOME/miniconda3/bin/activate}"
-CONDA_ENV="${CONDA_ENV-tapcdp}"                               # empty = use the Python already on PATH
+CONDA_ENV="${CONDA_ENV-base}"                                 # base env (torch 2.14); "tapcdp" = env made by setup_env.sh
 PYTHON_VERSION="${PYTHON_VERSION:-3.11}"
 TORCH_INDEX_URL="${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu128}"   # CUDA 12.8 builds support Blackwell GPUs
 
 # ---- Data (downloaded on the login node by setup_env.sh; compute nodes need no internet) ----
-CIFAR_ROOT="${CIFAR_ROOT:-$RESULTS_DIR/data/cifar10}"
+SHARED=/janaki/common/Datasets                                # shared datasets on the cluster NAS (read-only use)
+if [ -d "$SHARED/cifar10/cifar-10-batches-py" ]; then CIFAR_DEFAULT="$SHARED/cifar10"; else CIFAR_DEFAULT="$RESULTS_DIR/data/cifar10"; fi
+if [ -d "$SHARED/COCO/val2017" ]; then COCO_DEFAULT="$SHARED/COCO/val2017"; else COCO_DEFAULT="$RESULTS_DIR/data/coco/val2017"; fi
+CIFAR_ROOT="${CIFAR_ROOT:-$CIFAR_DEFAULT}"
 IMAGENET_ROOT="${IMAGENET_ROOT:-$RESULTS_DIR/data/imagenet}"  # needs train/ and val/ (one folder per class); missing = ImageNet stages are skipped
+JANAKI_PRIVATE="/janaki/backup$HOME"                          # private 500 GB NAS folder (mirrors the home path)
+JANAKI_SHARED="/janaki/common/$USER"                          # own folder in the shared pool (used until the private one exists)
+if [ -d "$JANAKI_PRIVATE" ]; then FT_DEFAULT="$JANAKI_PRIVATE/tapcdp_data/imagenet256"
+elif [ -d "$JANAKI_SHARED" ]; then FT_DEFAULT="$JANAKI_SHARED/tapcdp_data/imagenet256"
+else FT_DEFAULT="$RESULTS_DIR/data/imagenet256"; fi
+IMAGENET_FT_ROOT="${IMAGENET_FT_ROOT:-$FT_DEFAULT}"            # 256-px ImageNet training copy (~50 GB, job 9): on Janaki, not in the 200 GB home
 IMAGENETTE_ROOT="${IMAGENETTE_ROOT:-$RESULTS_DIR/data/imagenette2-320}"   # train/ and val/ (get_imagenette.sh)
-LATENCY_IMAGES="${LATENCY_IMAGES:-$RESULTS_DIR/data/coco/val2017}"   # photos for latency timing if ImageNet is missing (get_coco.sh)
+LATENCY_IMAGES="${LATENCY_IMAGES:-$COCO_DEFAULT}"   # photos for latency timing if ImageNet is missing (get_coco.sh)
 export TORCH_HOME="${TORCH_HOME:-$RESULTS_DIR/data/torch_cache}"   # pretrained ResNet weights
 
 # ---- Hardware (the SLURM settings themselves are in the #SBATCH lines of job*.sh) ----
-SLURM_CPUS="${SLURM_CPUS:-8}"                 # CPUs per job
+SLURM_CPUS="${SLURM_CPUS:-8}"                 # CPUs per job (max on cn4_mangala)
 NUM_GPUS="${NUM_GPUS:-2}"
 
 # ---- Experiment size ----

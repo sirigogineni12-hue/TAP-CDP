@@ -1,12 +1,12 @@
 #!/bin/bash
 #SBATCH --job-name=tapcdp_1p_pilot
-#SBATCH --account=YOUR_ACCOUNT
-#SBATCH --partition=YOUR_PARTITION
-#SBATCH --qos=YOUR_QOS
+#SBATCH --account=cminds_anandi
+#SBATCH --partition=cn4_mangala
+#SBATCH --qos=mangala
 #SBATCH --gres=gpu:2
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=8          ## adjust to your cluster
-#SBATCH --mem=188G                ## adjust to your cluster
+#SBATCH --cpus-per-task=8          ## max allowed on cn4_mangala
+#SBATCH --mem=188G                ## max 94.4 GB per GPU on cn4_mangala
 #SBATCH --time=04:00:00
 #SBATCH --output=results/logs/%x_%j.out
 #SBATCH --error=results/logs/%x_%j.err

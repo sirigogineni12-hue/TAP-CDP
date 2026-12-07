@@ -7,7 +7,8 @@ For each test image (center-cropped to the network input size) and each JPEG qua
   * YCbCr DCT models (192 channels): the same for luma, and the chroma table masked by the union of the
     Cb and Cr masks (baseline JPEG shares one table between Cb and Cr); 4:4:4, as in training.
 For the input-dependent Xu et al. gate, the static mask is the set of channels kept for more than half of
-the test images (Xu et al. likewise derive a static selection from the gate statistics).
+the held-out VALIDATION images (third revision; the second revision used the test images). It is read from
+result.json (runs trained after the fix, mask_source = "validation") or from mask_val.json (xu_val_mask.py).
 The encoded bytes are measured directly; bpp = 8 * bytes / (H * W) is reported both for the
 whole file (including headers) and for the entropy-coded scan only. Accuracy is computed on
 the decoded files, using each model's normal preprocessing.
@@ -16,6 +17,7 @@ Output: rate_accuracy.json
 import argparse
 import io
 import json
+import os
 
 import numpy as np
 import torch
@@ -90,6 +92,44 @@ def encoder_settings(q, mask):
     return [masked_luma(q, mask), chroma], 0
 
 
+def chroma_mask_420(keep64):
+    """Chroma band mask for a 4:2:0 file, from a full-resolution (4:4:4) chroma band mask: an 8x8 block of the
+    subsampled plane spans 16x16 pixels, so its band (u, v) carries full-resolution frequency (u/2, v/2);
+    band (u, v) is kept when full-resolution band (u // 2, v // 2) is kept."""
+    return [keep64[(u // 2) * 8 + (v // 2)] for u in range(8) for v in range(8)]
+
+
+def encoder_tables(q, mask=None, chroma="shared", subsampling=0):
+    """Third revision: quantization tables for the encoder controls (encoder_controls.py).
+    mask None = standard libjpeg tables. chroma='shared': one chroma table masked by the union of the Cb and Cr
+    masks (the second-revision encoder); 'separate': three tables, so Cb and Cr are masked exactly.
+    subsampling 2 (4:2:0) maps the chroma masks with chroma_mask_420. Returns (tables, subsampling)."""
+    luma, chroma_t = scaled(LUMA, q), scaled(CHROMA, q)
+    if mask is None:
+        return [luma, chroma_t], subsampling
+    cb, cr = list(mask[64:128]), list(mask[128:192])
+    if subsampling == 2:
+        cb, cr = chroma_mask_420(cb), chroma_mask_420(cr)
+    apply = lambda t, keep: [v if k > 0.5 else 255 for v, k in zip(t, keep)]
+    luma_m = apply(luma, mask[:64])
+    if chroma == "shared":
+        return [luma_m, apply(chroma_t, [max(a, b) for a, b in zip(cb, cr)])], subsampling
+    return [luma_m, apply(chroma_t, cb), apply(chroma_t, cr)], subsampling
+
+
+def run_mask(run_dir, cfg, res):
+    """Binary channel mask written into the encoder tables. For the Xu gate, only a validation-derived mask."""
+    if cfg["mode"] != "xugate":
+        return res.get("mask_binary")
+    if res.get("mask_source") == "validation":
+        return res["mask_binary"]
+    path = os.path.join(run_dir, "mask_val.json")
+    if not os.path.exists(path):
+        raise SystemExit(f"{run_dir}: Xu gate without a validation-derived mask; run xu_val_mask.py first")
+    with open(path) as f:
+        return json.load(f)["mask_binary_val"]
+
+
 @torch.no_grad()
 def masked_band_leakage(base, crop, mask_binary, q, n=64):
     """Fraction of luma DCT energy left in discarded bands after encoding (sanity check that
@@ -144,7 +184,7 @@ def main():
         if a.designs is not None and design_label(cfg) not in a.designs:
             continue
         model, cfg, res = load_run(r, dev)
-        models.append((res["run_id"], cfg["mode"], model, res.get("mask_binary")))
+        models.append((res["run_id"], cfg["mode"], model, run_mask(r, cfg, res)))
     print(f"{len(models)} models to measure", flush=True)
     if a.pretrained_pixel:
         assert a.dataset == "imagenet"

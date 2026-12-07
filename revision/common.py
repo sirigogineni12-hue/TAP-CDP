@@ -156,7 +156,19 @@ def rgb_to_ycbcr(x):
     return torch.cat([y, cb, cr], 1)
 
 
-COMPONENTS = {"y": 1, "ycbcr": 3}
+def rgb_to_ycbcr_jpeg(x, mean, std):
+    """JPEG-convention YCbCr: the colour transform applied by JPEG encoders to 0-255 RGB, minus the level
+    shift of 128 that precedes the DCT. Takes normalized RGB and undoes the normalization first, so the block
+    DCT of this tensor equals the dequantized coefficients stored in a 4:4:4 JPEG file (bitstream.py)."""
+    rgb = (x * std.view(1, 3, 1, 1) + mean.view(1, 3, 1, 1)) * 255.0
+    r, g, b = rgb[:, 0:1], rgb[:, 1:2], rgb[:, 2:3]
+    y = 0.299 * r + 0.587 * g + 0.114 * b - 128.0
+    cb = -0.168736 * r - 0.331264 * g + 0.5 * b
+    cr = 0.5 * r - 0.418688 * g - 0.081312 * b
+    return torch.cat([y, cb, cr], 1)
+
+
+COMPONENTS = {"y": 1, "ycbcr": 3, "ycbcr_jpeg": 3}
 
 
 # ----------------------------------------------------------------------------
@@ -200,6 +212,41 @@ class TopKMask(nn.Module):
         return x * mask.view(1, -1, 1, 1), hard
 
 
+class HardConcreteMask(nn.Module):
+    """TACS with a hard-concrete (L0) relaxation (Louizos et al., ICLR 2018), added for the third revision.
+
+    Each channel has a gate z in [0, 1] drawn per image from the stretched and clipped concrete distribution
+    with location log_alpha (beta = 2/3, gamma = -0.1, zeta = 1.1). Exact zeros and ones have non-zero
+    probability, so the penalty can act on the expected number of channels that are open, P(z != 0), instead
+    of on a sigmoid probability that sits at the 0.5 threshold. At evaluation the binary mask keeps a channel
+    when the deterministic gate clip(sigmoid(log_alpha) (zeta - gamma) + gamma, 0, 1) exceeds 0.5,
+    i.e. when log_alpha > 0; the same binary mask is written into the encoder tables."""
+
+    def __init__(self, channels, init_log_alpha=2.0, beta=2.0 / 3.0, gamma=-0.1, zeta=1.1):
+        super().__init__()
+        self.beta, self.gamma, self.zeta = beta, gamma, zeta
+        self.log_alpha = nn.Parameter(torch.full((channels,), float(init_log_alpha)))
+
+    def p_open(self):
+        """P(z != 0) per channel; the penalty is lambda * sum over channels (Louizos et al., Eq. 12)."""
+        return torch.sigmoid(self.log_alpha - self.beta * math.log(-self.gamma / self.zeta))
+
+    def deterministic(self):
+        return (torch.sigmoid(self.log_alpha) * (self.zeta - self.gamma) + self.gamma).clamp(0.0, 1.0)
+
+    def hard(self):
+        return (self.deterministic().detach() > 0.5).float()
+
+    def forward(self, x):
+        if self.training:
+            u = torch.rand(x.shape[0], x.shape[1], device=x.device).clamp(1e-6, 1.0 - 1e-6)
+            s = torch.sigmoid((torch.log(u) - torch.log1p(-u) + self.log_alpha) / self.beta)
+            z = (s * (self.zeta - self.gamma) + self.gamma).clamp(0.0, 1.0)
+            return x * z[:, :, None, None].to(x.dtype), self.p_open()
+        h = self.hard()
+        return x * h.view(1, -1, 1, 1).to(x.dtype), h
+
+
 class XuGate(nn.Module):
     """Input-dependent channel gate after Xu et al., "Learning in the Frequency Domain" (CVPR 2020), Sec. 3.2
     (our re-implementation): average pooling -> 1x1 conv (C -> C) -> two numbers per channel from per-channel
@@ -238,14 +285,23 @@ class DctClassifier(nn.Module):
     """
 
     def __init__(self, backbone, num_classes, mode, k=None, mask_seed=0, epochs=100,
-                 pretrained=True, tau_start=5.0, tau_end=0.1, tacs_init=0.0, color="y", stem="pool", dct_norm=False):
+                 pretrained=True, tau_start=5.0, tau_end=0.1, tacs_init=0.0, color="y", stem="pool", dct_norm=False,
+                 dataset="imagenet"):
         super().__init__()
         self.mode, self.color, self.dct_norm = mode, color, dct_norm
+        # RGB normalization of the data loader, undone for the JPEG-convention input (not saved in checkpoints).
+        self.register_buffer("rgb_mean", torch.tensor(MEAN[dataset]), persistent=False)
+        self.register_buffer("rgb_std", torch.tensor(STD[dataset]), persistent=False)
         c = 64 * COMPONENTS[color]
-        self.backbone = ModifiedResNet(name=backbone, num_classes=num_classes, pretrained=pretrained)
-        if c != 64:
-            self.backbone.stem[0] = nn.Conv2d(c, 64, kernel_size=1, stride=1, bias=False)
-        apply_stem(self.backbone, stem)
+        if backbone in MODERN:
+            if stem != "pool":
+                raise ValueError("ConvNeXt-T / Swin-T DCT models use their own 1x1 stem (leave --stem pool)")
+            self.backbone = ModernDctBackbone(backbone, c, num_classes, pretrained)
+        else:
+            self.backbone = ModifiedResNet(name=backbone, num_classes=num_classes, pretrained=pretrained)
+            if c != 64:
+                self.backbone.stem[0] = nn.Conv2d(c, 64, kernel_size=1, stride=1, bias=False)
+            apply_stem(self.backbone, stem)
         # Per-channel mean/std of the DCT coefficients on training images (Xu et al.); set by set_dct_stats().
         self.register_buffer("dct_mean", torch.zeros(c))
         self.register_buffer("dct_std", torch.ones(c))
@@ -256,6 +312,8 @@ class DctClassifier(nn.Module):
             nn.init.constant_(self.tacs.w, tacs_init)
         elif mode == "xugate":
             self.gate = XuGate(c)
+        elif mode == "hardconcrete":
+            self.hc = HardConcreteMask(c, init_log_alpha=tacs_init)
         elif mode == "topk":
             self.topk = TopKMask(c, k, mask_seed)
         else:
@@ -264,19 +322,30 @@ class DctClassifier(nn.Module):
     def dct_features(self, rgb):
         with torch.autocast(device_type=rgb.device.type, enabled=False):
             x = rgb.float()
+            if self.color == "ycbcr_jpeg":
+                return block_dct(rgb_to_ycbcr_jpeg(x, self.rgb_mean, self.rgb_std))
             return block_dct(rgb_to_y(x) if self.color == "y" else rgb_to_ycbcr(x))
 
-    def set_dct_stats(self, mean, std):
-        self.dct_mean.copy_(mean); self.dct_std.copy_(std.clamp_min(1e-6))
+    def set_dct_stats(self, mean, std, std_floor=None):
+        """std_floor (third revision, Reviewer 2 comment 5): lower bound on the standard deviation used for
+        normalization, in coefficient units (JPEG-convention input: 0-255 scale, orthonormal DCT)."""
+        self.dct_mean.copy_(mean); self.dct_std.copy_(std.clamp_min(std_floor if std_floor else 1e-6))
 
     def forward(self, rgb):
-        coeffs = self.dct_features(rgb)
+        return self.classify_coefficients(self.dct_features(rgb))
+
+    def classify_coefficients(self, coeffs):
+        """Classify block-DCT coefficients (B, 64*C, H/8, W/8): computed from pixels by dct_features, or read
+        from a JPEG bitstream (bitstream.coefficient_tensor) for the JPEG-convention models."""
+        coeffs = coeffs.float()
         if self.dct_norm:
             coeffs = (coeffs - self.dct_mean.view(1, -1, 1, 1)) / self.dct_std.view(1, -1, 1, 1)
         if self.mode == "learned":
             z, m = self.tacs(coeffs)
         elif self.mode == "xugate":
             z, m = self.gate(coeffs)
+        elif self.mode == "hardconcrete":
+            z, m = self.hc(coeffs)
         elif self.mode == "topk":
             z, m = self.topk(coeffs)
         else:
@@ -295,6 +364,8 @@ class DctClassifier(nn.Module):
             return freq, (freq > 0.5).float(), None
         if self.mode == "topk":
             return torch.sigmoid(self.topk.s.detach().float().cpu()), self.topk.hard().cpu(), None
+        if self.mode == "hardconcrete":   # probability = P(gate != 0)
+            return self.hc.p_open().detach().float().cpu(), self.hc.hard().cpu(), None
         return self.fixed.cpu(), self.fixed.cpu(), None
 
 
@@ -314,12 +385,50 @@ def estimate_dct_stats(model, loader, device, max_images=10000):
     return mean.float(), (s2 / n - mean * mean).clamp_min(0).sqrt().float()
 
 
-class PixelClassifier(nn.Module):
-    """Standard torchvision ResNet on normalized RGB (pixel-domain baseline).
-    stem='cifar' is the usual CIFAR adaptation: 3x3 stride-1 first convolution and no max-pool."""
+MODERN = ("convnext_tiny", "swin_t")
 
-    def __init__(self, backbone, num_classes, pretrained=True, stem="pool"):
+
+def modern_net(name, num_classes, pretrained=True):
+    """torchvision ConvNeXt-T or Swin-T (ImageNet-1k weights), with a new head when num_classes != 1000."""
+    net = getattr(torchvision.models, name)(weights="IMAGENET1K_V1" if pretrained else None)
+    if num_classes != 1000:
+        if name == "convnext_tiny":
+            net.classifier[2] = nn.Linear(net.classifier[2].in_features, num_classes)
+        else:
+            net.head = nn.Linear(net.head.in_features, num_classes)
+    return net
+
+
+class ModernDctBackbone(nn.Module):
+    """ConvNeXt-T / Swin-T on block-DCT coefficients (third revision, Reviewer 1 question 2).
+    The 4x4 stride-4 patch embedding on RGB is replaced by a 1x1 convolution on the coefficient channels
+    (one position per 8x8 block, i.e. stride 8), the same change as the 1x1 stem of the DCT ResNets.
+    Every later layer keeps its ImageNet weights; the stages run at 1/8, 1/16, 1/32 and 1/64 of the input
+    size instead of 1/4 ... 1/32 (Swin pads odd sizes before patch merging and windows larger than the map)."""
+
+    def __init__(self, name, in_ch, num_classes, pretrained=True):
         super().__init__()
+        self.net = modern_net(name, num_classes, pretrained)
+        old = self.net.features[0][0]
+        self.net.features[0][0] = nn.Conv2d(in_ch, old.out_channels, kernel_size=1, stride=1)
+
+    def forward(self, z):
+        return self.net(z)
+
+
+class PixelClassifier(nn.Module):
+    """Standard torchvision ResNet (or ConvNeXt-T / Swin-T) on normalized RGB (pixel-domain baseline).
+    stem='cifar' is the usual CIFAR adaptation: 3x3 stride-1 first convolution and no max-pool.
+    reinit_stem=True (third revision, Reviewers 2 and 3) replaces the pretrained first convolution of the
+    ResNet by a newly initialized one, as the DCT models do with their new 1x1 stem."""
+
+    def __init__(self, backbone, num_classes, pretrained=True, stem="pool", reinit_stem=False):
+        super().__init__()
+        if backbone in MODERN:
+            if stem != "pool" or reinit_stem:
+                raise ValueError("ConvNeXt-T / Swin-T pixel baselines take neither --stem nor --reinit_stem")
+            self.net = modern_net(backbone, num_classes, pretrained)
+            return
         weights = {"resnet18": "IMAGENET1K_V1", "resnet50": "IMAGENET1K_V1"}[backbone] if pretrained else None
         self.net = getattr(torchvision.models, backbone)(weights=weights)
         if num_classes != 1000:
@@ -329,6 +438,8 @@ class PixelClassifier(nn.Module):
             self.net.maxpool = nn.Identity()
         elif stem != "pool":
             raise ValueError(stem)
+        if reinit_stem:   # PyTorch default initialization, like the new stem convolution of the DCT models
+            self.net.conv1 = nn.Conv2d(3, 64, kernel_size=7, stride=2, padding=3, bias=False)
 
     def forward(self, rgb):
         return self.net(rgb), None
@@ -337,11 +448,13 @@ class PixelClassifier(nn.Module):
 def build_model(args, num_classes):
     stem = getattr(args, "stem", "pool")
     if args.mode == "pixel":
-        return PixelClassifier(args.backbone, num_classes, pretrained=not args.no_pretrained, stem=stem)
+        return PixelClassifier(args.backbone, num_classes, pretrained=not args.no_pretrained, stem=stem,
+                               reinit_stem=getattr(args, "reinit_stem", False))
     return DctClassifier(args.backbone, num_classes, args.mode, k=args.k, mask_seed=args.seed,
                          epochs=args.epochs, pretrained=not args.no_pretrained,
+                         tau_start=getattr(args, "tau_start", 5.0), tau_end=getattr(args, "tau_end", 0.1),
                          tacs_init=getattr(args, "tacs_init", 0.0), color=getattr(args, "color", "y"),
-                         stem=stem, dct_norm=getattr(args, "dct_norm", False))
+                         stem=stem, dct_norm=getattr(args, "dct_norm", False), dataset=args.dataset)
 
 
 # ----------------------------------------------------------------------------
@@ -386,7 +499,7 @@ def train_transform(dataset):
     # Identical to the authors' dataset.py.
     if dataset == "cifar10":
         ops = [transforms.RandomCrop(32, padding=4), transforms.RandomHorizontalFlip()]
-    elif dataset == "imagenette":   # torchvision reference recipe without colour jitter (8 CPUs decode the images)
+    elif dataset in ("imagenette", "imagenet"):   # torchvision reference recipe without colour jitter (8 CPUs decode)
         ops = [transforms.RandomResizedCrop(224), transforms.RandomHorizontalFlip()]
     else:
         ops = [transforms.RandomResizedCrop(224), transforms.RandomHorizontalFlip(),

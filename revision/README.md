@@ -1,7 +1,7 @@
 # TAP-CDP revision experiments (electronics-4595630)
 
 These scripts produce every number and figure needed to answer the three reviewers, directly
-from real runs, on a SLURM GPU cluster (job files in this folder; set the account, partition and QoS lines for your cluster). They use `TACS` and `ModifiedResNet` unchanged from
+from real runs, on the kalpana SLURM cluster. They use `TACS` and `ModifiedResNet` unchanged from
 the repository's `tap_hybridnet.py`, plus a corrected `block_dct` (see "Facts from the code").
 
 **Rule for the revision:** every number in the revised paper and the response letter must come
@@ -128,8 +128,8 @@ Problems in the repository code:
 - **`block_dct` crashes on the paper's input sizes.** Its last reshape reads the shape of the
   tensor before the permute, so it only runs when the image height is 512; it fails on 32x32
   (CIFAR-10) and 224x224 (ImageNet). The kit uses a corrected version, and `test_block_dct.py`
-  shows it matches the original exactly where the original runs. The original `tap_hybridnet.py`
-  is kept unchanged for transparency; all revision experiments use the corrected function.
+  shows it matches the original exactly where the original runs. Push this fix to the GitHub
+  repository, since the paper links it.
 - **TACS starts with every band switched off** (`w = 0`, and `sigmoid(0) = 0.5` fails the strict
   `> 0.5` test). In a short test on real CIFAR-10 images bands did switch on after a few steps;
   to be safe, CIFAR-10 runs both the repository initialization and an all-on start (init 2).

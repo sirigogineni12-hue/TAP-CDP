@@ -71,7 +71,7 @@ def macs_for(flops, dataset, backbone, mode, bands, arch="y/pool"):
     if arch == "y/pool":
         as_impl, pruned = rec["dct_backbone_macs_64ch"], rec["dct_backbone_macs_pruned_k"]
     else:   # coefficient normalization adds no MACs
-        d = rec.get("designs", {}).get(arch.replace("/norm", ""))
+        d = rec.get("designs", {}).get(arch.replace("/norm", "").replace("ycbcr_jpeg", "ycbcr"))   # same network
         if d is None:
             return None, None
         as_impl, pruned = d["macs_all_channels"], d["macs_pruned_k"]
