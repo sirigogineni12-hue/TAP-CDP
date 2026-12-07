@@ -1,7 +1,8 @@
 # Third revision (electronics-4736394, December 2026)
 
 This file adds the third-revision experiments to `README.md`, which describes the kit, the layout and jobs 0–13.
-All outputs are written to `results/` (`$RESULTS_DIR` in `config.sh`). Every run folder `results/runs/<id>/`
+All outputs are written to `results/` (`$RESULTS_DIR` in `config.sh`). In the repository this folder, as used
+for the third revision, is `results_round3.zip` (unpack it with `unzip -o results_round3.zip` in the repository root). Every run folder `results/runs/<id>/`
 holds `config.json` (all arguments), `result.json` (accuracies, mask, software versions, code hash) and the
 training log. `test_preds.npz` (per-image test predictions) is kept for the ImageNet runs. Checkpoints (`*.pt`)
 and the datasets (`results/data/`) are not in the repository.
@@ -44,7 +45,7 @@ Set `TAPCDP_RESULTS` to read a different result folder, or `TAPCDP_FIG_OUT` to w
 | Table 15 (std floor) | `bitstream_eval_imagenette_round3.json`, `bitstream_eval_imagenet_floor.json` | job 16 (step 5), `eval_bitstream.py` |
 | Table 16, Figure 4 (Imagenette rate) | `rate_accuracy_imagenette.json` | job 11, `rate_accuracy.py` |
 | CIFAR-10 rate (Xu gate, validation masks) | `rate_accuracy_cifar10_xuval.json`, `rate_accuracy_cifar10_lowq_xuval.json` | job 17 |
-| Table 18 (decoding cost) | `bitstream_bench*.json` | job 7, `bitstream_bench.py` |
+| Table 18 (decoding cost) | `TAP-CDP_update_R2/results/bitstream_bench_imagenet.json` (second-revision measurement, unchanged) | job 7, `bitstream_bench.py` |
 | Table 19 (end to end) | `e2e_bench_v2_q90.json`, `e2e_bench_v2_q50.json` | job 17, `e2e_bench.py` |
 | Table 20 (stage latency, energy) | `latency*.json`, `report/latency*.csv`, `report/energy*.csv` | job 4, `profile_latency.py` |
 | Table 21 (original design) | `runs/cifar10_resnet18_*_e100` without design suffix | job 1 |
@@ -58,7 +59,7 @@ the paper no longer uses them.
 
 Model selection uses a held-out part of each training set, drawn by `common.heldout_split` with `split_seed=0`.
 The split is independent of the run seed: 500 images per class for CIFAR-10, 50 for Imagenette, 10 for
-ImageNet-1k. `dump_splits.py` writes the lists to `results/splits/` (CPU only):
+ImageNet-1k. The lists are in `splits/` in the repository root. `dump_splits.py` writes them to `results/splits/` (CPU only):
 
 ```bash
 python revision/dump_splits.py
